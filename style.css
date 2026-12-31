@@ -263,6 +263,63 @@ input[type="text"]:focus {
 }
 
 /* ==========================================================================
+   QUICK-PICK & RECENT TICKER CHIPS
+   ========================================================================== */
+.ticker-suggestions {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+    margin-top: 2px;
+}
+
+.ticker-chip {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    padding: 6px 8px;
+    border-radius: 999px;
+    border: 1.5px solid var(--input-border);
+    background: var(--card-bg);
+    color: var(--text-primary);
+    font-size: 0.78rem;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    cursor: pointer;
+    transition: all 0.2s ease;
+    line-height: 1.2;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.ticker-chip:hover {
+    background: rgba(102, 126, 234, 0.1);
+    border-color: var(--accent-color);
+    color: var(--accent-color);
+    transform: translateY(-1px);
+}
+
+.ticker-chip.selected {
+    background: var(--accent-gradient);
+    color: #fff;
+    border-color: var(--accent-color);
+    box-shadow: 0 2px 8px rgba(102, 126, 234, 0.28);
+}
+
+.ticker-chip.recent:not(.selected) {
+    border-color: rgba(102, 126, 234, 0.45);
+}
+
+.ticker-chip-icon {
+    width: 11px;
+    height: 11px;
+    flex-shrink: 0;
+    opacity: 0.78;
+}
+
+/* ==========================================================================
    BUTTON GROUPS
    ========================================================================== */
 .benchmark-btn-group {

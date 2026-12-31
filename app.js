@@ -3,6 +3,7 @@
 
 const form = document.getElementById('stock-form');
 const mainTickerInput = document.getElementById('main-ticker');
+const tickerSuggestionsDiv = document.getElementById('ticker-suggestions');
 const benchmarkBtnGroup = document.getElementById('benchmark-btn-group');
 const benchmarkBtns = benchmarkBtnGroup ? benchmarkBtnGroup.querySelectorAll('.benchmark-btn') : [];
 const customBenchmarkInput = document.getElementById('custom-benchmark-input');
@@ -21,6 +22,9 @@ const copyLinkBtn = document.getElementById('copy-link-btn');
 const copyLinkText = document.getElementById('copy-link-text');
 
 const PRESET_BENCHMARKS = new Set(['VOO', 'QQQ', 'VTI', 'USD']);
+const DEFAULT_TICKER_SUGGESTIONS = ['GOOG', 'NVDA', 'AAPL', 'TSLA', 'MSFT', 'AMZN'];
+const MAX_TICKER_CHIPS = 6;
+const RECENT_TICKERS_STORAGE_KEY = 'beatTheIndex.recentTickers';
 const PRICE_TYPE_META = {
     adjclose: {
         label: 'Adjusted Close',
@@ -49,6 +53,8 @@ let selectedPriceType = 'adjclose'; // Default to total return (Adjusted Close)
 let chartInstance = null;
 let latestRequestId = 0;
 let activeAbortController = null;
+let recentTickers = loadRecentTickers();
+let pendingRecentTicker = null;
 
 const compareBtn = form.querySelector('button[type="submit"]');
 const loadingBtnText = document.getElementById('loading-btn-text');
@@ -100,6 +106,65 @@ function clearError() {
         errorDiv.remove();
         errorDiv = null;
     }
+}
+
+// Session-scoped recent tickers (stored only after successful lookups)
+function loadRecentTickers() {
+    try {
+        const raw = sessionStorage.getItem(RECENT_TICKERS_STORAGE_KEY);
+        if (!raw) return [];
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return [];
+        return parsed
+            .filter(item => typeof item === 'string' && item.trim())
+            .map(item => item.trim().toUpperCase())
+            .slice(0, MAX_TICKER_CHIPS);
+    } catch {
+        return [];
+    }
+}
+
+function saveRecentTickers(tickers) {
+    try {
+        sessionStorage.setItem(RECENT_TICKERS_STORAGE_KEY, JSON.stringify(tickers));
+    } catch {
+        // Ignore storage errors in restricted browsing contexts
+    }
+}
+
+function recordRecentTicker(symbol) {
+    const normalized = (symbol || '').trim().toUpperCase();
+    if (!normalized) return;
+    recentTickers = [normalized, ...recentTickers.filter(t => t !== normalized)].slice(0, MAX_TICKER_CHIPS);
+    saveRecentTickers(recentTickers);
+    renderTickerSuggestions();
+}
+
+function renderTickerSuggestions() {
+    if (!tickerSuggestionsDiv) return;
+
+    const currentTicker = mainTickerInput.value.trim().toUpperCase();
+    const recentSet = new Set(recentTickers);
+    const combined = [...recentTickers];
+
+    for (const suggestion of DEFAULT_TICKER_SUGGESTIONS) {
+        if (combined.length >= MAX_TICKER_CHIPS) break;
+        if (!recentSet.has(suggestion)) {
+            combined.push(suggestion);
+        }
+    }
+
+    const clockIcon = '<svg class="ticker-chip-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>';
+
+    tickerSuggestionsDiv.innerHTML = combined.slice(0, MAX_TICKER_CHIPS).map(ticker => {
+        const isRecent = recentSet.has(ticker);
+        const isSelected = ticker === currentTicker;
+        const classes = ['ticker-chip'];
+        if (isRecent) classes.push('recent');
+        if (isSelected) classes.push('selected');
+        const title = isRecent ? `Recent in this session: ${ticker}` : `Compare ${ticker}`;
+        return `<button type="button" class="${classes.join(' ')}" data-ticker="${ticker}" title="${title}" aria-pressed="${isSelected}">${isRecent ? clockIcon : ''}<span>${ticker}</span></button>`;
+    }).join('');
 }
 
 // Utility: Check whether enough inputs exist to trigger an auto-refresh
@@ -768,6 +833,7 @@ function initializeApp() {
     populateYearDropdown();
     applyStateFromURL();
     updateIntervalButtons();
+    renderTickerSuggestions();
 
     if (yearSelect) {
         yearSelect.removeEventListener('change', handleYearSelection);
@@ -780,6 +846,29 @@ function initializeApp() {
     setTimeout(() => {
         form.dispatchEvent(new Event('submit'));
     }, 100);
+}
+
+// Handle quick-pick ticker chip clicks and manual ticker input
+if (tickerSuggestionsDiv) {
+    tickerSuggestionsDiv.addEventListener('click', (e) => {
+        const chip = e.target.closest('.ticker-chip');
+        if (!chip) return;
+        const ticker = chip.dataset.ticker;
+        if (!ticker) return;
+        mainTickerInput.value = ticker;
+        pendingRecentTicker = null;
+        renderTickerSuggestions();
+        if (hasValidInputs()) {
+            form.dispatchEvent(new Event('submit'));
+        }
+    });
+}
+
+if (mainTickerInput) {
+    mainTickerInput.addEventListener('input', () => {
+        pendingRecentTicker = mainTickerInput.value.trim().toUpperCase() || null;
+        renderTickerSuggestions();
+    });
 }
 
 intervalGroup.addEventListener('click', (e) => {
@@ -954,6 +1043,12 @@ form.addEventListener('submit', async (e) => {
             mainTicker,
             benchmarkTicker
         );
+        if (pendingRecentTicker === mainTicker) {
+            pendingRecentTicker = null;
+            recordRecentTicker(mainTicker);
+        } else {
+            renderTickerSuggestions();
+        }
     } catch (err) {
         if (requestId !== latestRequestId) return;
         if (err && err.name === 'AbortError' && !didTimeout) return;
