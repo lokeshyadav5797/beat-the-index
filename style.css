@@ -277,12 +277,13 @@ input[type="text"]:focus {
     margin-top: 4px; /* Add some space above the new row */
 }
 
-/* Ensure custom input fills its grid cell */
+/* Ensure custom input fills cleanly and remains readable */
 #custom-benchmark-input {
-    text-align: left; /* Center the text inside the input */
-    width: 150px;
-    height: 20px;
-    flex-grow: 0;
+    text-align: left;
+    width: 100%;
+    padding: 10px 14px;
+    height: auto;
+    flex-grow: 1;
 }
 
 .benchmark-btn {
@@ -584,7 +585,7 @@ button[type="submit"]:active {
     top: 100%;
     min-width: 120px;
     max-width: 180px;
-    background: #fff !important;
+    background: var(--container-bg) !important;
     opacity: 1 !important;
     border: 2px solid var(--input-border);
     box-shadow: 0 4px 16px var(--shadow-light);
@@ -651,6 +652,10 @@ button[type="submit"]:active {
     grid-template-columns: 1fr 1fr;
     gap: 16px;
     align-items: start;
+}
+
+.summary-grid.single-item {
+    grid-template-columns: 1fr;
 }
 
 .summary-item {
@@ -822,17 +827,17 @@ button[type="submit"]:active {
     
     .header-section {
         gap: 12px;
-        margin-bottom: 0px;
+        margin-bottom: 16px;
     }
     
     h1 {
         font-size: 1.8rem;
-        line-height: 1.1;
+        line-height: 1.15;
     }
     
     .subtitle {
         font-size: 1rem;
-        margin: -20px 0 0 0;
+        margin: 6px 0 0 0;
     }
     
     .dark-mode-toggle {

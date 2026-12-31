@@ -43,16 +43,19 @@ const compareBtn = form.querySelector('button[type="submit"]');
 const loadingBtnText = document.getElementById('loading-btn-text');
 let loadingTimeout = null;
 
+// Cloudflare Worker proxy for Yahoo Finance chart data
+const WORKER_PROXY_URL = 'https://beat-the-index-proxy.lokeshyadav0005.workers.dev';
+
 // Map UI interval to Yahoo Finance range/interval
 const INTERVAL_MAP = {
     '30d': { range: '1mo', interval: '1d', days: 30 },
     '90d': { range: '3mo', interval: '1d', days: 90 },
     '6mo': { range: '6mo', interval: '1d', days: 182 },
-    'ytd': { range: 'ytd', interval: '1d', days: 0 }, // Will be calculated dynamically
+    'ytd': { range: 'ytd', interval: '1d', days: 0 }, // Calculated dynamically from actual dates
     '1y': { range: '1y', interval: '1d', days: 365 },
-    '5y': { range: '5y', interval: '1wk', days: 365*5 },
-    '10y': { range: '10y', interval: '1wk', days: 365*10 },
-    'since': { range: '10y', interval: '1wk', days: -1 }, // Will be calculated dynamically based on selected year
+    '5y': { range: '5y', interval: '1wk', days: 365 * 5 },
+    '10y': { range: '10y', interval: '1wk', days: 365 * 10 },
+    'since': { range: null, interval: '1wk', days: -1 }, // Uses period1/period2 based on selectedYear
 };
 
 // Utility: Show/hide loading in button after 2s delay
@@ -88,25 +91,38 @@ function clearError() {
     }
 }
 
-// Fetch historical data from Yahoo Finance (no API key required)
-async function fetchStockData(symbol, intervalKey, priceType) {
-    console.log(`Fetching data for ${symbol} with interval ${intervalKey}`);
-    const { range, interval } = INTERVAL_MAP[intervalKey];
-    // Yahoo Finance unofficial endpoint (CORS proxy needed for browser)
-    const proxy = 'https://corsproxy.io/?';
-    const url = `${proxy}https://query1.finance.yahoo.com/v8/finance/chart/${symbol}?range=${range}&interval=${interval}&includeAdjustedClose=true`;
-    console.log('Fetching URL:', url);
-    
+// Fetch historical data from Yahoo Finance via Cloudflare Worker proxy
+async function fetchStockData(symbol, intervalKey) {
+    const params = new URLSearchParams({ symbol });
+
+    if (intervalKey === 'since') {
+        const currentYear = new Date().getFullYear();
+        const period1 = Math.floor(Date.UTC(selectedYear, 0, 1) / 1000);
+        // Round period2 up to 5-minute buckets so Cloudflare edge caching stays effective
+        const period2 = Math.ceil(Date.now() / 300000) * 300;
+        const interval = (currentYear - selectedYear) <= 2 ? '1d' : '1wk';
+        params.set('period1', String(period1));
+        params.set('period2', String(period2));
+        params.set('interval', interval);
+    } else {
+        const { range, interval } = INTERVAL_MAP[intervalKey];
+        params.set('range', range);
+        params.set('interval', interval);
+    }
+
+    const url = `${WORKER_PROXY_URL}/?${params.toString()}`;
+
     try {
         const resp = await fetch(url);
-        console.log('Response status:', resp.status);
-        if (!resp.ok) throw new Error(`Network error: ${resp.status}`);
-        const data = await resp.json();
-        console.log('Response data:', data);
-        if (!data.chart || data.chart.error) {
-            throw new Error(data.chart?.error?.description || 'API error');
+        const data = await resp.json().catch(() => null);
+        if (!resp.ok) {
+            const apiError = data?.chart?.error?.description || data?.error || `Network error: ${resp.status}`;
+            throw new Error(apiError);
         }
-        const result = data.chart.result[0];
+        if (!data || !data.chart || data.chart.error) {
+            throw new Error(data?.chart?.error?.description || 'API error');
+        }
+        const result = data.chart.result?.[0];
         if (!result) throw new Error('No data found for ' + symbol);
         return result;
     } catch (error) {
@@ -115,92 +131,68 @@ async function fetchStockData(symbol, intervalKey, priceType) {
     }
 }
 
-// Parse and align data for charting (Yahoo Finance)
-function processData(yahooResult, days, priceType) {
-    const timestamps = yahooResult.timestamp;
-    let prices;
-    if (priceType === 'adjclose') {
-        prices = yahooResult.indicators.adjclose[0].adjclose;
-    } else {
-        prices = yahooResult.indicators.quote[0].close;
+// Convert UNIX timestamp to YYYY-MM-DD in the exchange's timezone
+function formatTimestampToDate(ts, timeZone) {
+    const d = new Date(ts * 1000);
+    try {
+        const parts = new Intl.DateTimeFormat('en-US', {
+            timeZone: timeZone || 'America/New_York',
+            year: 'numeric',
+            month: '2-digit',
+            day: '2-digit'
+        }).formatToParts(d);
+        const year = parts.find(p => p.type === 'year').value;
+        const month = parts.find(p => p.type === 'month').value;
+        const day = parts.find(p => p.type === 'day').value;
+        return `${year}-${month}-${day}`;
+    } catch {
+        return d.toISOString().slice(0, 10);
     }
-    // Convert timestamps to YYYY-MM-DD in PST timezone
-    const dates = timestamps.map(ts => {
-        const d = new Date(ts * 1000);
-        // Convert to PST (UTC-8) or PDT (UTC-7) based on daylight saving
-        const pstDate = new Date(d.toLocaleString("en-US", {timeZone: "America/Los_Angeles"}));
-        return pstDate.toISOString().slice(0, 10);
-    });
-    
-    // Handle YTD case - calculate actual days from start of year
-    let actualDays = days;
-    if (days === 0) { // YTD case
-        const currentDate = new Date();
-        const startOfYear = new Date(currentDate.getFullYear(), 0, 1); // January 1st of current year
-        actualDays = Math.ceil((currentDate - startOfYear) / (1000 * 60 * 60 * 24));
-        
-        // Only keep last N days (if available)
-        const slicedDates = dates.slice(-actualDays);
-        const slicedPrices = prices.slice(-actualDays);
-        return { dates: slicedDates, prices: slicedPrices };
-    } else if (days === -1) { // Since case - filter by actual date range
-        const currentDate = new Date();
-        const startOfSelectedYear = new Date(selectedYear, 0, 1); // January 1st of selected year
-        const startOfSelectedYearStr = startOfSelectedYear.toISOString().slice(0, 10);
-        
-        console.log('Since case: filtering data from', startOfSelectedYearStr, 'to current date');
-        console.log('Since case: selectedYear =', selectedYear, 'startOfSelectedYear =', startOfSelectedYear);
-        console.log('Since case: original data has', dates.length, 'data points');
-        
-        // Filter data to only include dates from the selected year onwards
-        const filteredData = dates.map((date, index) => ({ date, price: prices[index] }))
-            .filter(item => item.date >= startOfSelectedYearStr)
-            .filter(item => item.price !== null && item.price !== undefined); // Remove any null/undefined prices
-        
-        const filteredDates = filteredData.map(item => item.date);
-        const filteredPrices = filteredData.map(item => item.price);
-        
-        console.log('Since case: filtered data from', dates.length, 'data points to', filteredDates.length, 'data points');
-        
-        // If no data found after filtering, try to find the earliest available data
-        if (filteredDates.length === 0) {
-            console.log('Since case: no data found after filtering! Trying to find earliest available data...');
-            
-            // Find the earliest available data point
-            const validData = dates.map((date, index) => ({ date, price: prices[index] }))
-                .filter(item => item.price !== null && item.price !== undefined);
-            
-            if (validData.length > 0) {
-                // Sort by date to find the earliest
-                validData.sort((a, b) => a.date.localeCompare(b.date));
-                const earliestDate = validData[0].date;
-                console.log('Since case: earliest available data is from', earliestDate);
-                
-                // Use all available data from the earliest date
-                const fallbackDates = validData.map(item => item.date);
-                const fallbackPrices = validData.map(item => item.price);
-                
-                console.log('Since case: using fallback data from', fallbackDates.length, 'data points');
-                console.log('Since case: fallback date range from', fallbackDates[0], 'to', fallbackDates[fallbackDates.length - 1]);
-                
-                return { dates: fallbackDates, prices: fallbackPrices };
-            } else {
-                console.log('Since case: no valid data found at all!');
-                throw new Error(`No data available for the selected time period. Try selecting a different year or time interval.`);
-            }
+}
+
+// Parse YYYY-MM-DD into a local Date without UTC midnight timezone shifting
+function parseLocalDate(dateStr) {
+    const [year, month, day] = dateStr.split('-').map(Number);
+    return new Date(year, month - 1, day);
+}
+
+// Parse, clean, and deduplicate Yahoo Finance data for charting
+function processData(yahooResult, intervalKey, priceType) {
+    const timestamps = yahooResult.timestamp || [];
+    const quoteClose = yahooResult.indicators?.quote?.[0]?.close || [];
+    const adjClose = yahooResult.indicators?.adjclose?.[0]?.adjclose;
+    const prices = (priceType === 'adjclose' && Array.isArray(adjClose)) ? adjClose : quoteClose;
+    const timeZone = yahooResult.meta?.exchangeTimezoneName || 'America/New_York';
+
+    // Deduplicate same-date timestamps (keep latest bar) and strip invalid/null prices
+    const byDate = new Map();
+    for (let i = 0; i < timestamps.length; i++) {
+        const price = prices[i];
+        if (price === null || price === undefined || !Number.isFinite(price) || price <= 0) {
+            continue;
         }
-        
-        if (filteredDates.length > 0) {
-            console.log('Since case: date range from', filteredDates[0], 'to', filteredDates[filteredDates.length - 1]);
-        }
-        
-        return { dates: filteredDates, prices: filteredPrices };
-    } else {
-        // Only keep last N days (if available) for other intervals
-        const slicedDates = dates.slice(-actualDays);
-        const slicedPrices = prices.slice(-actualDays);
-        return { dates: slicedDates, prices: slicedPrices };
+        const dateStr = formatTimestampToDate(timestamps[i], timeZone);
+        byDate.set(dateStr, price);
     }
+
+    let entries = Array.from(byDate.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+
+    if (intervalKey === 'since') {
+        const startOfSelectedYearStr = `${selectedYear}-01-01`;
+        const filtered = entries.filter(([date]) => date >= startOfSelectedYearStr);
+        if (filtered.length > 0) {
+            entries = filtered;
+        }
+    }
+
+    if (entries.length === 0) {
+        throw new Error('No data available for the selected time period. Try selecting a different year or time interval.');
+    }
+
+    return {
+        dates: entries.map(([date]) => date),
+        prices: entries.map(([, price]) => price)
+    };
 }
 
 // Normalize prices to initial value (for relative growth)
@@ -242,15 +234,16 @@ function renderChart(labels, relativeData, scaleType, mainLabel, benchmarkLabel,
     console.log('renderChart called with:', { labels: labels.length, relativeData: relativeData.length, mainPrices: mainPrices.length, benchPrices: benchPrices.length });
     
     if (chartInstance) {
-        console.log('Destroying existing chart instance');
         chartInstance.destroy();
+        chartInstance = null;
     }
-    // Convert labels to date objects for time scale in PST timezone
-    const dateObjs = labels.map(d => {
-        // Create date in PST timezone
-        const pstDate = new Date(d + 'T00:00:00');
-        return new Date(pstDate.toLocaleString("en-US", {timeZone: "America/Los_Angeles"}));
-    });
+    // Parse YYYY-MM-DD labels directly into local calendar dates
+    const dateObjs = labels.map(parseLocalDate);
+    const isAbsolute = benchmarkLabel === 'USD';
+    const spanDays = dateObjs.length >= 2
+        ? (dateObjs[dateObjs.length - 1] - dateObjs[0]) / (1000 * 60 * 60 * 24)
+        : 0;
+    const timeUnit = spanDays <= 45 ? 'day' : (spanDays <= 730 ? 'month' : 'year');
     
     // Convert relative data to percentage format (e.g., 1.15 -> 15%, 0.94 -> -6%)
     const percentageData = relativeData.map(value => (value - 1) * 100);
@@ -263,6 +256,8 @@ function renderChart(labels, relativeData, scaleType, mainLabel, benchmarkLabel,
     const textColor = isDark ? '#e2e8f0' : '#2d3748';
     const gridColor = isDark ? 'rgba(160, 174, 192, 0.2)' : 'rgba(226, 232, 240, 0.5)';
     const pointBorderColor = isDark ? '#2d3748' : '#fff';
+    const zeroLineColor = isDark ? '#a0aec0' : '#2d3748';
+    const zeroLabelTextColor = isDark ? '#1a202c' : '#fff';
     
     // Get the latest value of growth
     const latestGrowth = percentageData[percentageData.length - 1];
@@ -339,11 +334,17 @@ function renderChart(labels, relativeData, scaleType, mainLabel, benchmarkLabel,
                     callbacks: {
                         label: function(context) {
                             const index = context.dataIndex;
-                            const relativeGrowth = context.parsed.y.toFixed(2);
+                            const growth = context.parsed.y.toFixed(2);
                             const mainPrice = mainPrices[index] ? mainPrices[index].toFixed(2) : 'N/A';
+                            if (isAbsolute) {
+                                return [
+                                    `Absolute Growth: ${growth}%`,
+                                    `${mainLabel}: $${mainPrice}`
+                                ];
+                            }
                             const benchPrice = benchPrices[index] ? benchPrices[index].toFixed(2) : 'N/A';
                             return [
-                                `Relative Growth: ${relativeGrowth}%`,
+                                `Relative Growth: ${growth}%`,
                                 `${mainLabel}: $${mainPrice}`,
                                 `${benchmarkLabel}: $${benchPrice}`
                             ];
@@ -372,22 +373,22 @@ function renderChart(labels, relativeData, scaleType, mainLabel, benchmarkLabel,
                                 xAdjust: 10,
                                 yAdjust: 0,
                                 padding: 6,
-                                cornerRadius: 6
+                                borderRadius: 6
                             }
                         },
                         zeroLine: {
                             type: 'line',
                             yMin: 0,
                             yMax: 0,
-                            borderColor: '#000',
+                            borderColor: zeroLineColor,
                             borderWidth: 2,
                             borderDash: [],
                             label: {
                                 display: true,
                                 content: '0%',
                                 position: 'end',
-                                backgroundColor: '#000',
-                                color: '#fff',
+                                backgroundColor: zeroLineColor,
+                                color: zeroLabelTextColor,
                                 font: {
                                     weight: 'bold',
                                     size: 12
@@ -395,7 +396,7 @@ function renderChart(labels, relativeData, scaleType, mainLabel, benchmarkLabel,
                                 xAdjust: 10,
                                 yAdjust: 0,
                                 padding: 6,
-                                cornerRadius: 6
+                                borderRadius: 6
                             }
                         }
                     }
@@ -406,7 +407,7 @@ function renderChart(labels, relativeData, scaleType, mainLabel, benchmarkLabel,
                     type: scaleType,
                     title: { 
                         display: true, 
-                        text: 'Relative Growth (%)',
+                        text: isAbsolute ? 'Absolute Growth (%)' : 'Relative Growth (%)',
                         font: {
                             size: 16,
                             weight: 'bold'
@@ -419,11 +420,12 @@ function renderChart(labels, relativeData, scaleType, mainLabel, benchmarkLabel,
                             weight: '600'
                         },
                         color: function(context) {
+                            const currentTextColor = document.documentElement.getAttribute('data-theme') === 'dark' ? '#e2e8f0' : '#2d3748';
                             // Highlight the latest value tick in annotationColor
-                            if (context.tick.value === Math.round(latestGrowth * 100) / 100) {
+                            if (context.tick && context.tick.value === Math.round(latestGrowth * 100) / 100) {
                                 return annotationColor;
                             }
-                            return textColor;
+                            return currentTextColor;
                         },
                         callback: function(value) {
                             return value.toFixed(2) + '%';
@@ -478,12 +480,12 @@ function renderChart(labels, relativeData, scaleType, mainLabel, benchmarkLabel,
                 x: {
                     type: 'time',
                     time: {
-                        unit: 'month',
+                        unit: timeUnit,
                         displayFormats: {
                             month: 'MMM yyyy',
                             quarter: 'MMM yyyy',
                             year: 'yyyy',
-                            day: 'MMM d, yyyy'
+                            day: 'MMM d'
                         },
                         tooltipFormat: 'MMM d, yyyy'
                     },
@@ -518,39 +520,24 @@ function renderChart(labels, relativeData, scaleType, mainLabel, benchmarkLabel,
     });
 }
 
-// Render summary statistics
+// Render summary statistics using the aligned date series
 function renderSummaryStats(main, benchmark, intervalKey, mainLabel, benchmarkLabel) {
-    let days = INTERVAL_MAP[intervalKey].days;
-    let years = days / 365;
-    
-    // Handle YTD case - calculate actual days from start of year
-    if (days === 0) { // YTD case
-        const currentDate = new Date();
-        const startOfYear = new Date(currentDate.getFullYear(), 0, 1); // January 1st of current year
-        days = Math.ceil((currentDate - startOfYear) / (1000 * 60 * 60 * 24));
-        years = days / 365;
-    } else if (days === -1) { // Since case - calculate days from selected year to current date
-        const currentDate = new Date();
-        const startOfSelectedYear = new Date(selectedYear, 0, 1); // January 1st of selected year
-        days = Math.ceil((currentDate - startOfSelectedYear) / (1000 * 60 * 60 * 24));
-        if (days < 0) days = 0; // Ensure we don't have negative days
-        years = days / 365;
+    let years = 0;
+    if (main.dates.length >= 2) {
+        const firstDate = parseLocalDate(main.dates[0]);
+        const lastDate = parseLocalDate(main.dates[main.dates.length - 1]);
+        const elapsedDays = Math.max(0, (lastDate - firstDate) / (1000 * 60 * 60 * 24));
+        years = elapsedDays / 365.25;
     }
-    
+
     const mainGrowth = percentGrowth(main.prices).toFixed(2);
-    const benchGrowth = percentGrowth(benchmark.prices).toFixed(2);
     const mainCAGR = calculateCAGR(main.prices, years).toFixed(2);
-    const benchCAGR = calculateCAGR(benchmark.prices, years).toFixed(2);
-    
-    // Determine performance colors
     const mainGrowthClass = parseFloat(mainGrowth) >= 0 ? 'positive' : 'negative';
-    const benchGrowthClass = parseFloat(benchGrowth) >= 0 ? 'positive' : 'negative';
     const mainCAGRClass = parseFloat(mainCAGR) >= 0 ? 'positive' : 'negative';
-    const benchCAGRClass = parseFloat(benchCAGR) >= 0 ? 'positive' : 'negative';
-    
+
     // Get interval display name
     const intervalNames = {
-        '30d': '30 Days', 
+        '30d': '30 Days',
         '90d': '90 Days',
         '6mo': '6 Months',
         'ytd': 'Year to Date',
@@ -559,7 +546,26 @@ function renderSummaryStats(main, benchmark, intervalKey, mainLabel, benchmarkLa
         '10y': '10 Years',
         'since': `Since ${selectedYear}`
     };
-    
+
+    if (benchmarkLabel === 'USD') {
+        summaryStatsDiv.innerHTML = `
+            <div class="summary-grid single-item">
+                <div class="summary-item">
+                    <span class="summary-label">${intervalNames[intervalKey]} Performance</span>
+                    <span class="summary-ticker">${mainLabel}</span>
+                    <span class="summary-value ${mainGrowthClass}">${mainGrowth}%</span>
+                    <span class="summary-cagr ${mainCAGRClass}">CAGR: ${mainCAGR}%</span>
+                </div>
+            </div>
+        `;
+        return;
+    }
+
+    const benchGrowth = percentGrowth(benchmark.prices).toFixed(2);
+    const benchCAGR = calculateCAGR(benchmark.prices, years).toFixed(2);
+    const benchGrowthClass = parseFloat(benchGrowth) >= 0 ? 'positive' : 'negative';
+    const benchCAGRClass = parseFloat(benchCAGR) >= 0 ? 'positive' : 'negative';
+
     summaryStatsDiv.innerHTML = `
         <div class="summary-grid">
             <div class="summary-item">
@@ -809,63 +815,57 @@ form.addEventListener('submit', async (e) => {
         if (!mainTicker || (!benchmarkTicker && selectedBenchmark !== 'USD')) throw new Error('Please enter both ticker symbols.');
         // Fetch data in parallel
         const [mainTS, benchTS] = await Promise.all([
-            fetchStockData(mainTicker, intervalKey, selectedPriceType),
-            benchmarkTicker === 'USD' ? Promise.resolve({ results: [] }) : fetchStockData(benchmarkTicker, intervalKey, selectedPriceType)
+            fetchStockData(mainTicker, intervalKey),
+            benchmarkTicker === 'USD' ? Promise.resolve(null) : fetchStockData(benchmarkTicker, intervalKey)
         ]);
-        let days = INTERVAL_MAP[intervalKey].days;
-        
-        // Handle YTD case - calculate actual days from start of year
-        if (days === 0) { // YTD case
-            const currentDate = new Date();
-            const startOfYear = new Date(currentDate.getFullYear(), 0, 1); // January 1st of current year
-            days = Math.ceil((currentDate - startOfYear) / (1000 * 60 * 60 * 24));
-            console.log('YTD case: calculated days =', days);
-        }
-        // Note: Since case (days === -1) is handled in processData function
-        
-        const main = processData(mainTS, days, selectedPriceType);
-        const bench = benchmarkTicker === 'USD' ? { dates: main.dates, prices: Array(main.dates.length).fill(1) } : processData(benchTS, days, selectedPriceType);
-        
+
+        const main = processData(mainTS, intervalKey, selectedPriceType);
+        const bench = benchmarkTicker === 'USD'
+            ? { dates: main.dates, prices: Array(main.dates.length).fill(1) }
+            : processData(benchTS, intervalKey, selectedPriceType);
+
         // Validate that we have data after processing
         if (main.dates.length === 0 || bench.dates.length === 0) {
             throw new Error(`No data available for ${main.dates.length === 0 ? mainTicker : benchmarkTicker} in the selected time period. Try selecting a different year or time interval.`);
         }
-        
-        console.log('Data processed successfully:', {
-            main: { dates: main.dates.length, prices: main.prices.length },
-            bench: { dates: bench.dates.length, prices: bench.prices.length }
-        });
-        
-        // Align dates (intersection)
-        const commonDates = main.dates.filter(d => bench.dates.includes(d));
-        
+
+        // Align dates (1:1 intersection using Map)
+        const benchByDate = new Map(bench.dates.map((d, i) => [d, bench.prices[i]]));
+        const commonDates = [];
+        const mainPrices = [];
+        const benchPrices = [];
+        for (let i = 0; i < main.dates.length; i++) {
+            const d = main.dates[i];
+            if (benchByDate.has(d)) {
+                commonDates.push(d);
+                mainPrices.push(main.prices[i]);
+                benchPrices.push(benchByDate.get(d));
+            }
+        }
+
         if (commonDates.length === 0) {
             throw new Error('No overlapping dates found between the two stocks. Try selecting a different time period.');
         }
-        
-        const mainIdx = main.dates.map((d, i) => commonDates.includes(d) ? i : -1).filter(i => i !== -1);
-        const benchIdx = bench.dates.map((d, i) => commonDates.includes(d) ? i : -1).filter(i => i !== -1);
-        const mainPrices = mainIdx.map(i => main.prices[i]);
-        const benchPrices = benchIdx.map(i => bench.prices[i]);
+
         // Compute relative price (stock / benchmark), normalized to 1.0
         const relativePricesRaw = mainPrices.map((p, i) => p / benchPrices[i]);
         const relativePrices = normalizeToOne(relativePricesRaw);
-        
-        console.log('Chart data prepared:', {
-            commonDates: commonDates.length,
-            mainPrices: mainPrices.length,
-            benchPrices: benchPrices.length,
-            relativePrices: relativePrices.length
-        });
-        
-        console.log('About to render chart...');
+
         renderChart(commonDates, relativePrices, scaleType, mainTicker, benchmarkTicker, mainPrices, benchPrices);
-        console.log('Chart rendered successfully');
-        renderSummaryStats(main, bench, intervalKey, mainTicker, benchmarkTicker);
+        renderSummaryStats(
+            { dates: commonDates, prices: mainPrices },
+            { dates: commonDates, prices: benchPrices },
+            intervalKey,
+            mainTicker,
+            benchmarkTicker
+        );
     } catch (err) {
         console.error('Error in form submission:', err);
         showError(err.message || 'Failed to fetch data.');
-        if (chartInstance) chartInstance.destroy();
+        if (chartInstance) {
+            chartInstance.destroy();
+            chartInstance = null;
+        }
     } finally {
         clearTimeout(requestTimeout);
         setLoading(false);
@@ -903,17 +903,29 @@ function updateChartTheme() {
     const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
     const textColor = isDark ? '#e2e8f0' : '#2d3748';
     const gridColor = isDark ? 'rgba(160, 174, 192, 0.2)' : 'rgba(226, 232, 240, 0.5)';
+    const pointBorderColor = isDark ? '#2d3748' : '#fff';
+    const zeroLineColor = isDark ? '#a0aec0' : '#2d3748';
+    const zeroLabelTextColor = isDark ? '#1a202c' : '#fff';
     
-    // Update chart options
-    chartInstance.options.plugins.legend.labels.color = textColor;
+    // Update chart options while preserving dynamic y-tick callback
     chartInstance.options.scales.x.ticks.color = textColor;
-    chartInstance.options.scales.y.ticks.color = textColor;
     chartInstance.options.scales.x.title.color = textColor;
     chartInstance.options.scales.y.title.color = textColor;
     chartInstance.options.scales.x.grid.color = gridColor;
     chartInstance.options.scales.y.grid.color = gridColor;
+    if (chartInstance.data.datasets[0]) {
+        chartInstance.data.datasets[0].pointBorderColor = pointBorderColor;
+    }
+    const zeroLine = chartInstance.options.plugins?.annotation?.annotations?.zeroLine;
+    if (zeroLine) {
+        zeroLine.borderColor = zeroLineColor;
+        if (zeroLine.label) {
+            zeroLine.label.backgroundColor = zeroLineColor;
+            zeroLine.label.color = zeroLabelTextColor;
+        }
+    }
     
-    chartInstance.update();
+    chartInstance.update('none');
 }
 
 // Initialize dark mode when page loads
