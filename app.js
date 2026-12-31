@@ -25,6 +25,11 @@ const PRESET_BENCHMARKS = new Set(['VOO', 'QQQ', 'VTI', 'USD']);
 const DEFAULT_TICKER_SUGGESTIONS = ['GOOG', 'NVDA', 'AAPL', 'TSLA', 'MSFT', 'AMZN'];
 const MAX_TICKER_CHIPS = 6;
 const RECENT_TICKERS_STORAGE_KEY = 'beatTheIndex.recentTickers';
+const SERIES_CACHE_PREFIX = 'beatTheIndex.series.v1.';
+const SERIES_CACHE_INDEX_KEY = 'beatTheIndex.series.v1.index';
+const SERIES_FRESH_TTL_MS = 30 * 60 * 1000; // 30 min fresh in browser cache
+const SERIES_STALE_TTL_MS = 24 * 60 * 60 * 1000; // 24h stale fallback if Yahoo 429s
+const MAX_LOCAL_CACHED_SYMBOLS = 15;
 const PRICE_TYPE_META = {
     adjclose: {
         label: 'Adjusted Close',
@@ -55,6 +60,8 @@ let latestRequestId = 0;
 let activeAbortController = null;
 let recentTickers = loadRecentTickers();
 let pendingRecentTicker = null;
+const memorySeriesCache = new Map();
+const inFlightSymbolFetches = new Map();
 
 const compareBtn = form.querySelector('button[type="submit"]');
 const loadingBtnText = document.getElementById('loading-btn-text');
@@ -278,37 +285,239 @@ function syncStateToURL(mainTicker, benchmarkTicker, intervalKey, priceType) {
         : `${mainTicker} vs ${benchmarkTicker} (${intervalLabel}) · Relative Growth`;
 }
 
-// Fetch historical data from Yahoo Finance via Cloudflare Worker proxy
-async function fetchStockData(symbol, intervalKey, signal) {
-    const params = new URLSearchParams({ symbol });
+// Browser-side canonical series cache (memory + localStorage, 30m fresh / 24h stale fallback)
+function getCanonicalStartYear() {
+    return Math.min(minSelectableYear, new Date().getFullYear() - 10);
+}
 
+function readCachedSeries(symbol) {
+    const now = Date.now();
+    const mem = memorySeriesCache.get(symbol);
+    if (mem) {
+        const age = now - mem.fetchedAt;
+        if (age <= SERIES_STALE_TTL_MS) {
+            return { series: mem, isFresh: age <= SERIES_FRESH_TTL_MS };
+        }
+        memorySeriesCache.delete(symbol);
+    }
+
+    try {
+        const raw = localStorage.getItem(SERIES_CACHE_PREFIX + symbol);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || !Array.isArray(parsed.dates) || !Array.isArray(parsed.close) || !parsed.fetchedAt) {
+            return null;
+        }
+        const age = now - parsed.fetchedAt;
+        if (age > SERIES_STALE_TTL_MS) {
+            localStorage.removeItem(SERIES_CACHE_PREFIX + symbol);
+            return null;
+        }
+        memorySeriesCache.set(symbol, parsed);
+        return { series: parsed, isFresh: age <= SERIES_FRESH_TTL_MS };
+    } catch {
+        return null;
+    }
+}
+
+function writeCachedSeries(symbol, series) {
+    memorySeriesCache.set(symbol, series);
+    try {
+        let index = [];
+        try {
+            const parsedIndex = JSON.parse(localStorage.getItem(SERIES_CACHE_INDEX_KEY) || '[]');
+            if (Array.isArray(parsedIndex)) index = parsedIndex;
+        } catch {
+            index = [];
+        }
+        index = [symbol, ...index.filter(s => s !== symbol)];
+        while (index.length > MAX_LOCAL_CACHED_SYMBOLS) {
+            const evicted = index.pop();
+            localStorage.removeItem(SERIES_CACHE_PREFIX + evicted);
+        }
+        localStorage.setItem(SERIES_CACHE_PREFIX + symbol, JSON.stringify(series));
+        localStorage.setItem(SERIES_CACHE_INDEX_KEY, JSON.stringify(index));
+    } catch {
+        // Ignore quota/storage errors; memory cache still works
+    }
+}
+
+function roundPrice(value) {
+    return Math.round(value * 10000) / 10000;
+}
+
+// Parse Yahoo Finance chart result into a single canonical series storing both close & adjclose
+function parseYahooSeries(yahooResult) {
+    const timestamps = yahooResult.timestamp || [];
+    const quoteClose = yahooResult.indicators?.quote?.[0]?.close || [];
+    const adjCloseRaw = yahooResult.indicators?.adjclose?.[0]?.adjclose;
+    const hasAdj = Array.isArray(adjCloseRaw);
+    const timeZone = yahooResult.meta?.exchangeTimezoneName || 'America/New_York';
+
+    const byDate = new Map();
+    for (let i = 0; i < timestamps.length; i++) {
+        const c = quoteClose[i];
+        const a = hasAdj ? adjCloseRaw[i] : c;
+        const validClose = Number.isFinite(c) && c > 0 ? roundPrice(c) : null;
+        const validAdj = Number.isFinite(a) && a > 0 ? roundPrice(a) : validClose;
+        if (validClose === null && validAdj === null) continue;
+        const dateStr = formatTimestampToDate(timestamps[i], timeZone);
+        byDate.set(dateStr, {
+            close: validClose !== null ? validClose : validAdj,
+            adjclose: validAdj !== null ? validAdj : validClose
+        });
+    }
+
+    const entries = Array.from(byDate.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+    if (entries.length === 0) {
+        throw new Error('No historical price data found.');
+    }
+
+    return {
+        dates: entries.map(([d]) => d),
+        close: entries.map(([, v]) => v.close),
+        adjclose: entries.map(([, v]) => v.adjclose),
+        fetchedAt: Date.now()
+    };
+}
+
+// Fetch canonical daily series once per symbol via Cloudflare Worker (with caching & 429 retry/stale fallback)
+async function fetchSymbolSeries(symbol, signal) {
+    const cached = readCachedSeries(symbol);
+    if (cached && cached.isFresh) {
+        return cached.series;
+    }
+
+    // Deduplicate concurrent fetches for the same symbol (e.g., rapid interval switches)
+    let fetchPromise = inFlightSymbolFetches.get(symbol);
+    if (!fetchPromise) {
+        const period1 = Math.floor(Date.UTC(getCanonicalStartYear(), 0, 1) / 1000);
+        const params = new URLSearchParams({
+            symbol,
+            period1: String(period1),
+            interval: '1d'
+        });
+        const url = `${WORKER_PROXY_URL}/?${params.toString()}`;
+
+        fetchPromise = (async () => {
+            let lastError = null;
+            for (let attempt = 0; attempt < 2; attempt++) {
+                if (attempt > 0) {
+                    await new Promise(resolve => setTimeout(resolve, 650));
+                }
+                const resp = await fetch(url);
+                const data = await resp.json().catch(() => null);
+                if (resp.ok && data && data.chart && !data.chart.error) {
+                    const result = data.chart.result?.[0];
+                    if (!result) throw new Error('No data found for ' + symbol);
+                    const series = parseYahooSeries(result);
+                    writeCachedSeries(symbol, series);
+                    return series;
+                }
+                const apiError = data?.chart?.error?.description || data?.error || `Network error: ${resp.status}`;
+                lastError = new Error(apiError);
+                // Only retry on 429 or 5xx
+                if (resp.status !== 429 && resp.status < 500) {
+                    throw lastError;
+                }
+            }
+            // Fall back to stale cached series if Yahoo temporarily rate-limits
+            if (cached) {
+                return cached.series;
+            }
+            throw lastError || new Error('Failed to fetch data for ' + symbol);
+        })().finally(() => {
+            inFlightSymbolFetches.delete(symbol);
+        });
+
+        inFlightSymbolFetches.set(symbol, fetchPromise);
+    }
+
+    if (!signal) return fetchPromise;
+    if (signal.aborted) {
+        const abortErr = new Error('Aborted');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+    }
+
+    return new Promise((resolve, reject) => {
+        const onAbort = () => {
+            const abortErr = new Error('Aborted');
+            abortErr.name = 'AbortError';
+            reject(abortErr);
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        fetchPromise.then(
+            val => {
+                signal.removeEventListener('abort', onAbort);
+                resolve(val);
+            },
+            err => {
+                signal.removeEventListener('abort', onAbort);
+                reject(err);
+            }
+        );
+    });
+}
+
+// Compute the YYYY-MM-DD cutoff date for local slicing of any UI interval
+function getIntervalStartDateStr(intervalKey, latestDateStr) {
     if (intervalKey === 'since') {
-        const period1 = Math.floor(Date.UTC(selectedYear, 0, 1) / 1000);
-        // Round period2 up to 5-minute buckets so Cloudflare edge caching stays effective
-        const period2 = Math.ceil(Date.now() / 300000) * 300;
-        params.set('period1', String(period1));
-        params.set('period2', String(period2));
-        params.set('interval', '1d');
-    } else {
-        const { range, interval } = INTERVAL_MAP[intervalKey];
-        params.set('range', range);
-        params.set('interval', interval);
+        return `${selectedYear}-01-01`;
+    }
+    const last = parseLocalDate(latestDateStr);
+    const start = new Date(last.getFullYear(), last.getMonth(), last.getDate());
+    switch (intervalKey) {
+        case '30d':
+            start.setDate(start.getDate() - 30);
+            break;
+        case '90d':
+            start.setDate(start.getDate() - 90);
+            break;
+        case '6mo':
+            start.setMonth(start.getMonth() - 6);
+            break;
+        case 'ytd':
+            start.setMonth(0, 1);
+            break;
+        case '1y':
+            start.setFullYear(start.getFullYear() - 1);
+            break;
+        case '5y':
+            start.setFullYear(start.getFullYear() - 5);
+            break;
+        case '10y':
+            start.setFullYear(start.getFullYear() - 10);
+            break;
+        default:
+            start.setFullYear(start.getFullYear() - 1);
+            break;
+    }
+    const y = start.getFullYear();
+    const m = String(start.getMonth() + 1).padStart(2, '0');
+    const d = String(start.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+}
+
+// Slice cached canonical series locally for any interval and priceType (0 network calls)
+function sliceSeries(series, intervalKey, priceType) {
+    const pricesArr = priceType === 'close' ? series.close : series.adjclose;
+    const latestDateStr = series.dates[series.dates.length - 1];
+    const startStr = getIntervalStartDateStr(intervalKey, latestDateStr);
+
+    const dates = [];
+    const prices = [];
+    for (let i = 0; i < series.dates.length; i++) {
+        if (series.dates[i] >= startStr) {
+            dates.push(series.dates[i]);
+            prices.push(pricesArr[i]);
+        }
     }
 
-    const url = `${WORKER_PROXY_URL}/?${params.toString()}`;
-
-    const resp = await fetch(url, { signal });
-    const data = await resp.json().catch(() => null);
-    if (!resp.ok) {
-        const apiError = data?.chart?.error?.description || data?.error || `Network error: ${resp.status}`;
-        throw new Error(apiError);
+    if (dates.length === 0) {
+        return { dates: series.dates.slice(), prices: pricesArr.slice() };
     }
-    if (!data || !data.chart || data.chart.error) {
-        throw new Error(data?.chart?.error?.description || 'API error');
-    }
-    const result = data.chart.result?.[0];
-    if (!result) throw new Error('No data found for ' + symbol);
-    return result;
+    return { dates, prices };
 }
 
 // Convert UNIX timestamp to YYYY-MM-DD in the exchange's timezone
@@ -351,45 +560,6 @@ function formatSignedPercent(value) {
     const rounded = Math.abs(value) < 0.005 ? 0 : value;
     const prefix = rounded > 0 ? '+' : '';
     return `${prefix}${rounded.toFixed(2)}%`;
-}
-
-// Parse, clean, and deduplicate Yahoo Finance data for charting
-function processData(yahooResult, intervalKey, priceType) {
-    const timestamps = yahooResult.timestamp || [];
-    const quoteClose = yahooResult.indicators?.quote?.[0]?.close || [];
-    const adjClose = yahooResult.indicators?.adjclose?.[0]?.adjclose;
-    const prices = (priceType === 'adjclose' && Array.isArray(adjClose)) ? adjClose : quoteClose;
-    const timeZone = yahooResult.meta?.exchangeTimezoneName || 'America/New_York';
-
-    // Deduplicate same-date timestamps (keep latest bar) and strip invalid/null prices
-    const byDate = new Map();
-    for (let i = 0; i < timestamps.length; i++) {
-        const price = prices[i];
-        if (price === null || price === undefined || !Number.isFinite(price) || price <= 0) {
-            continue;
-        }
-        const dateStr = formatTimestampToDate(timestamps[i], timeZone);
-        byDate.set(dateStr, price);
-    }
-
-    let entries = Array.from(byDate.entries()).sort((a, b) => a[0].localeCompare(b[0]));
-
-    if (intervalKey === 'since') {
-        const startOfSelectedYearStr = `${selectedYear}-01-01`;
-        const filtered = entries.filter(([date]) => date >= startOfSelectedYearStr);
-        if (filtered.length > 0) {
-            entries = filtered;
-        }
-    }
-
-    if (entries.length === 0) {
-        throw new Error('No data available for the selected time period. Try selecting a different year or time interval.');
-    }
-
-    return {
-        dates: entries.map(([date]) => date),
-        prices: entries.map(([, price]) => price)
-    };
 }
 
 // Calculate percentage growth
@@ -994,21 +1164,21 @@ form.addEventListener('submit', async (e) => {
         // Sync URL right away so sharing works even while loading
         syncStateToURL(mainTicker, benchmarkTicker, intervalKey, priceType);
 
-        // Fetch data in parallel (cancellable on newer clicks)
-        const [mainTS, benchTS] = await Promise.all([
-            fetchStockData(mainTicker, intervalKey, controller.signal),
+        // Fetch canonical series in parallel (instant cache hits for already-loaded tickers)
+        const [mainSeries, benchSeries] = await Promise.all([
+            fetchSymbolSeries(mainTicker, controller.signal),
             benchmarkTicker === 'USD'
                 ? Promise.resolve(null)
-                : fetchStockData(benchmarkTicker, intervalKey, controller.signal)
+                : fetchSymbolSeries(benchmarkTicker, controller.signal)
         ]);
 
         // Ignore stale responses if a newer submission has started
         if (requestId !== latestRequestId) return;
 
-        const main = processData(mainTS, intervalKey, priceType);
+        const main = sliceSeries(mainSeries, intervalKey, priceType);
         const bench = benchmarkTicker === 'USD'
             ? { dates: main.dates, prices: Array(main.dates.length).fill(1) }
-            : processData(benchTS, intervalKey, priceType);
+            : sliceSeries(benchSeries, intervalKey, priceType);
 
         if (main.dates.length === 0 || bench.dates.length === 0) {
             throw new Error(`No data available for ${main.dates.length === 0 ? mainTicker : benchmarkTicker} in the selected time period. Try selecting a different year or time interval.`);
